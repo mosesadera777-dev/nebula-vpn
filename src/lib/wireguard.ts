@@ -1,55 +1,74 @@
 import nacl from "tweetnacl";
-import { encodeBase64 } from "tweetnacl-util";
+import { base64ToBytes, bytesToBase64 } from "./encoding";
 
-export interface VpnNode {
-  id: string;
-  city: string;
-  country: string;
-  flag: string;
-  endpoint: string;
-  serverPublicKey: string;
-  latencyMs: number;
-  protocol: "WireGuard" | "AmneziaWG";
-}
+/** Client-safe WireGuard helpers. Private keys are generated in the browser and never sent anywhere. */
 
-export const DEMO_NODES: VpnNode[] = [
-  { id: "de-fra-01", city: "Frankfurt", country: "Germany", flag: "🇩🇪", endpoint: "fra1.nebulavpn.io:51820", serverPublicKey: "xTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg=", latencyMs: 28, protocol: "WireGuard" },
-  { id: "fi-hel-01", city: "Helsinki", country: "Finland", flag: "🇫🇮", endpoint: "hel1.nebulavpn.io:51820", serverPublicKey: "m9K2pL8vQ4wR7yT1nB6xZ3cV5fH8jK0mN2pQ4sW6yU8=", latencyMs: 21, protocol: "AmneziaWG" },
-  { id: "nl-ams-01", city: "Amsterdam", country: "Netherlands", flag: "🇳🇱", endpoint: "ams1.nebulavpn.io:51820", serverPublicKey: "k7J4hG2fD9sA1qW3eR5tY7uI9oP0zX8cV6bN4mK2lJ0=", latencyMs: 32, protocol: "WireGuard" },
-];
-
-export interface GeneratedTunnel {
-  deviceName: string;
+export interface WireGuardKeypair {
   privateKey: string;
   publicKey: string;
-  assignedIp: string;
-  node: VpnNode;
-  configText: string;
-  createdAt: string;
 }
 
-export function generateWireGuardKeypair() {
-  const pair = nacl.box.keyPair();
-  return { privateKey: encodeBase64(pair.secretKey), publicKey: encodeBase64(pair.publicKey) };
+/** Curve25519 clamping, exactly as `wg genkey` does. */
+export function clamp(secret: Uint8Array): Uint8Array {
+  const out = new Uint8Array(secret);
+  out[0] &= 248;
+  out[31] &= 127;
+  out[31] |= 64;
+  return out;
 }
 
-export function buildClientConfig(params: { deviceName: string; node: VpnNode; assignedIp?: string }): GeneratedTunnel {
-  const { privateKey, publicKey } = generateWireGuardKeypair();
-  const assignedIp = params.assignedIp || "10.8.0.2/32";
-  const configText = [
+export function publicKeyFromPrivate(privateKey: string): string {
+  const secret = base64ToBytes(privateKey);
+  if (secret.length !== 32) throw new Error("WireGuard private key must be 32 bytes");
+  return bytesToBase64(nacl.scalarMult.base(clamp(secret)));
+}
+
+export function generateWireGuardKeypair(random: (n: number) => Uint8Array = nacl.randomBytes): WireGuardKeypair {
+  const secret = clamp(random(32));
+  return { privateKey: bytesToBase64(secret), publicKey: bytesToBase64(nacl.scalarMult.base(secret)) };
+}
+
+export interface WireGuardConfigInput {
+  deviceName: string;
+  privateKey: string;
+  address: string;
+  serverPublicKey: string;
+  endpointHost: string;
+  endpointPort: number;
+  dns?: string[];
+  mtu?: number;
+  nodeLabel?: string;
+}
+
+function hostForEndpoint(host: string): string {
+  return host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
+}
+
+/** Builds a wg-quick / WireGuard-app compatible client config. */
+export function buildWireGuardConfig(input: WireGuardConfigInput): string {
+  const dns = input.dns ?? ["1.1.1.1", "1.0.0.1"];
+  const safe = (s: string) => s.replace(/[\r\n]/g, " ");
+  return [
     "[Interface]",
-    `# Device: ${params.deviceName}`,
-    `PrivateKey = ${privateKey}`,
-    `Address = ${assignedIp}`,
-    "DNS = 1.1.1.1, 9.9.9.9",
+    `# Device: ${safe(input.deviceName)}`,
+    `PrivateKey = ${input.privateKey}`,
+    `Address = ${input.address}`,
+    `DNS = ${dns.join(", ")}`,
+    `MTU = ${input.mtu ?? 1280}`,
     "",
     "[Peer]",
-    `# Node: ${params.node.city}, ${params.node.country} (${params.node.protocol})`,
-    `PublicKey = ${params.node.serverPublicKey}`,
-    `Endpoint = ${params.node.endpoint}`,
+    ...(input.nodeLabel ? [`# Node: ${safe(input.nodeLabel)}`] : []),
+    `PublicKey = ${input.serverPublicKey}`,
+    `Endpoint = ${hostForEndpoint(input.endpointHost)}:${input.endpointPort}`,
+    // ::/0 routes (and blackholes) IPv6 through the tunnel so it cannot leak.
     "AllowedIPs = 0.0.0.0/0, ::/0",
     "PersistentKeepalive = 25",
+    "",
   ].join("\n");
+}
 
-  return { deviceName: params.deviceName, privateKey, publicKey, assignedIp, node: params.node, configText, createdAt: new Date().toISOString() };
+export function configFileName(deviceName: string): string {
+  const slug = deviceName.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "") || "device";
+  // WireGuard apps derive the tunnel name from the file name: max 15 chars of [a-zA-Z0-9_=+.-].
+  return `${`nb-${slug}`.slice(0, 15).replace(/-+$/, "")}.conf`;
 }

@@ -1,47 +1,48 @@
-import { SignJWT, jwtVerify } from "jose";
 import { cookies } from "next/headers";
+import type { Sql } from "./db";
+import { isProduction, jwtSecret } from "./env";
+import { HttpError } from "./http";
+import { SESSION_COOKIE, SESSION_TTL_SECONDS, createSessionToken, readSessionToken, type SessionClaims } from "./session";
 
-const COOKIE_NAME = "nebula_session";
-
-function getSecret() {
-  return new TextEncoder().encode(process.env.JWT_SECRET || "nebula-dev-secret-change-me");
+export interface CurrentUser {
+  userId: string;
+  email: string;
 }
 
-export async function createSessionToken(payload: { userId: string; email: string }) {
-  return new SignJWT(payload)
-    .setProtectedHeader({ alg: "HS256" })
-    .setIssuedAt()
-    .setExpirationTime("30d")
-    .sign(getSecret());
-}
-
-export async function setSessionCookie(token: string) {
+export async function startSession(claims: SessionClaims): Promise<void> {
+  const token = await createSessionToken(claims, jwtSecret());
   const store = await cookies();
-  store.set(COOKIE_NAME, token, {
+  store.set(SESSION_COOKIE, token, {
     httpOnly: true,
     sameSite: "lax",
-    secure: process.env.NODE_ENV === "production",
+    secure: isProduction(),
     path: "/",
-    maxAge: 60 * 60 * 24 * 30,
+    maxAge: SESSION_TTL_SECONDS,
   });
 }
 
-export async function clearSessionCookie() {
+export async function endSession(): Promise<void> {
   const store = await cookies();
-  store.delete(COOKIE_NAME);
+  store.set(SESSION_COOKIE, "", { httpOnly: true, sameSite: "lax", secure: isProduction(), path: "/", maxAge: 0 });
 }
 
-export async function getCurrentUser(): Promise<{ userId: string; email: string } | null> {
-  try {
-    const store = await cookies();
-    const token = store.get(COOKIE_NAME)?.value;
-    if (!token) return null;
-    const { payload } = await jwtVerify(token, getSecret());
-    if (typeof payload.userId === "string" && typeof payload.email === "string") {
-      return { userId: payload.userId, email: payload.email };
-    }
-    return null;
-  } catch {
-    return null;
-  }
+/** Returns the signed-in user, re-checking token_version so revoked sessions stop working. */
+export async function getCurrentUser(sql: Sql): Promise<CurrentUser | null> {
+  const store = await cookies();
+  const token = store.get(SESSION_COOKIE)?.value;
+  if (!token) return null;
+  const claims = await readSessionToken(token, jwtSecret());
+  if (!claims) return null;
+  const rows = await sql<{ email: string; token_version: number }>`
+    select email, token_version from users where id = ${claims.userId}::uuid limit 1
+  `;
+  const row = rows[0];
+  if (!row || Number(row.token_version) !== claims.tv) return null;
+  return { userId: claims.userId, email: row.email };
+}
+
+export async function requireUser(sql: Sql): Promise<CurrentUser> {
+  const user = await getCurrentUser(sql);
+  if (!user) throw new HttpError(401, "Please sign in first.");
+  return user;
 }

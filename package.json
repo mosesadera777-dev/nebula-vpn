@@ -7,18 +7,22 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "check": "npm run lint && npm run typecheck && npm test && npm run build",
+    "db:migrate": "node scripts/migrate.mjs",
     "build:cf": "opennextjs-cloudflare build",
+    "preview": "opennextjs-cloudflare build && opennextjs-cloudflare preview",
     "deploy": "opennextjs-cloudflare build && opennextjs-cloudflare deploy"
   },
   "dependencies": {
     "@neondatabase/serverless": "^1.2.2",
     "@opennextjs/cloudflare": "^1.21.0",
-    "@supabase/ssr": "^0.12.7",
-    "@supabase/supabase-js": "^2.120.0",
-    "bcryptjs": "^3.0.3",
     "jose": "^6.3.1",
     "lucide-react": "^1.91.0",
     "next": "16.5.1",
+    "postgres": "^3.4.11",
     "qrcode.react": "^4.2.0",
     "react": "19.3.1",
     "react-dom": "19.3.1",
@@ -28,7 +32,6 @@
   "devDependencies": {
     "@tailwindcss/postcss": "^4.3.5",
     "@tailwindcss/turbopack": "4.3.3",
-    "@types/bcryptjs": "^2.4.6",
     "@types/node": "^20",
     "@types/react": "^19",
     "@types/react-dom": "^19",
@@ -37,6 +40,11 @@
     "postcss": "^8.5.35",
     "tailwindcss": "4.3.3",
     "typescript": "^5",
+    "vitest": "^3.2.7",
     "wrangler": "^4.173.1"
+  },
+  "description": "Free, open-source WireGuard + VLESS/Reality VPN platform on free-tier infrastructure",
+  "engines": {
+    "node": ">=20"
   }
 }

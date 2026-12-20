@@ -1,0 +1,52 @@
+# ---------------------------------------------------------------------------------------------
+# NebulaVPN control plane configuration.
+#
+#  * Local `npm run dev`:        copy to .env.local
+#  * Local `npm run preview`:    copy to .dev.vars (Wrangler's format is identical)
+#  * Cloudflare (production):    secrets via `npx wrangler secret put NAME`,
+#                                non-secret values in wrangler.jsonc "vars"
+#
+# Generate secrets with:  openssl rand -hex 32
+# Never commit real values. .env* and .dev.vars* are git-ignored.
+# ---------------------------------------------------------------------------------------------
+
+# --- Required (secrets) ----------------------------------------------------------------------
+
+# PostgreSQL connection string.
+#   Neon free tier (recommended, uses Neon's HTTP driver automatically):
+#     postgresql://USER:PASSWORD@ep-xxxx.REGION.aws.neon.tech/neondb?sslmode=require
+#   Supabase free tier (use the "Transaction pooler" string, port 6543):
+#     postgresql://postgres.PROJECT:PASSWORD@aws-0-REGION.pooler.supabase.com:6543/postgres
+DATABASE_URL=
+
+# Signs session cookies. At least 32 characters. Rotating it signs everyone out.
+JWT_SECRET=
+
+# Shared with every VPN node (same value in /etc/nebula-agent/agent.env on the nodes).
+# Used only to compute HMAC signatures; it is never sent over the network.
+NODE_API_SECRET=
+
+# --- Optional --------------------------------------------------------------------------------
+
+# Force a database driver: "neon" or "postgres". Default: auto-detect from DATABASE_URL.
+# DB_DRIVER=
+
+# Canonical public origin of the dashboard, used for CSRF checks behind proxies/custom domains.
+# APP_ORIGIN=https://vpn.example.com
+
+# Fair-use limits (all free).
+MAX_DEVICES_PER_USER=5
+# Per-device monthly data allowance in GB; 0 = unlimited. Keep
+# (devices you expect × this) below your nodes' free egress (Oracle: 10 TB/month).
+DEVICE_MONTHLY_QUOTA_GB=100
+
+# Set to false to close registrations (existing users can still sign in).
+SIGNUPS_ENABLED=true
+
+# PBKDF2 cost. Cloudflare Workers support at most 100000. Lower only if you hit CPU limits.
+PASSWORD_HASH_ITERATIONS=100000
+
+# Cloudflare Turnstile (free bot protection for sign-ups). Leave both empty to disable.
+# Create a widget at https://dash.cloudflare.com/?to=/:account/turnstile
+TURNSTILE_SITE_KEY=
+TURNSTILE_SECRET_KEY=
