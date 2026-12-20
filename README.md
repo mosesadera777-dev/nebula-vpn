@@ -160,6 +160,33 @@ Add `"TURNSTILE_SITE_KEY": "<site key>"` to `vars` in `wrangler.jsonc` and redep
    | TCP | 80 | Let's Encrypt HTTP-01 for the agent certificate |
    | TCP | 8443 | Node agent API (HTTPS, every request signed) |
 
+   Or do the same from **Cloud Shell** (the `>_` icon in the console header; `oci` and `jq` are
+   preinstalled). Paste your instance OCID (Instance details → OCID → Copy) into the first command.
+   The script keeps your existing rules (SSH included) and only adds the missing ones:
+
+   ```bash
+   INSTANCE_ID=ocid1.instance.oc1..paste-yours-here
+   ```
+
+   ```bash
+   SUBNET_ID=$(oci compute instance list-vnics --instance-id "$INSTANCE_ID" --query 'data[0]."subnet-id"' --raw-output)
+   SL_ID=$(oci network subnet get --subnet-id "$SUBNET_ID" --query 'data."security-list-ids"[0]' --raw-output)
+   oci network security-list get --security-list-id "$SL_ID" --query 'data."ingress-security-rules"' \
+     | jq 'def camel: gsub("-(?<c>[a-z])"; .c | ascii_upcase);
+           def ck: if type == "object" then with_entries((.key |= camel) | (.value |= ck))
+                   elif type == "array" then map(ck) else . end;
+           def rule(p; port): {protocol: p, source: "0.0.0.0/0", sourceType: "CIDR_BLOCK", isStateless: false}
+             + (if p == "6" then {tcpOptions: {destinationPortRange: {min: port, max: port}}}
+                else {udpOptions: {destinationPortRange: {min: port, max: port}}} end);
+           (del(.. | nulls) | ck) as $old
+           | $old + ([rule("17"; 51820), rule("6"; 443), rule("6"; 80), rule("6"; 8443)] - $old)' \
+     > ingress.json
+   oci network security-list update --security-list-id "$SL_ID" --ingress-security-rules file://ingress.json --force
+   ```
+
+   The update replaces the whole rule list, which is why the script reads the current rules
+   first. Check `ingress.json` before running the last line if you have custom rules.
+
 3. SSH in and run the installer with the same `NODE_API_SECRET` as the dashboard:
 
    ```bash
@@ -221,6 +248,7 @@ Every setting is an environment variable. Values from a previous run are kept in
 | `WG_PORT` / `WG_SUBNET` | `51820` / `10.66.0.0/22` | 1,021 client addresses per node |
 | `ENABLE_XRAY` / `VLESS_PORT` | `true` / `443` | VLESS + Reality listener |
 | `REALITY_SNI` / `REALITY_DEST` | `dl.google.com` / `<sni>:443` | The site Reality impersonates. Ideally pick a TLS 1.3 + HTTP/2 site hosted near your node. Avoid overused targets like `www.microsoft.com` or `www.apple.com`, which Xray warns about |
+| `USAGE_POLL_SECONDS` | `60` | How often the agent reads traffic counters and enforces quotas |
 | `ADMIN_CLIENT` | `wg` | First client to create: `wg`, `vless` or `none` |
 | `NEBULA_AGENT_SOURCE`, `NEBULA_AGENT_SHA256` | repo copy | Where to get the agent if the script runs outside a checkout |
 
@@ -346,3 +374,8 @@ tests/                Vitest unit and integration tests
   device configs. Users can revoke and recreate them in one click.
 - Use this responsibly, follow your providers' terms (Oracle and Cloudflare acceptable use) and
   local law. BitTorrent is blocked on VLESS nodes by default.
+
+## License
+
+[MIT](LICENSE). WireGuard, Xray-core, Caddy and the other tools the installer downloads keep
+their own licenses.

@@ -1,0 +1,183 @@
+name: Node E2E
+
+# Runs scripts/setup-free-node.sh on a real Ubuntu 24.04 VM (the GitHub runner) and tests the
+# result with real WireGuard and VLESS+Reality clients, then drives the dashboard Worker (in
+# workerd, via wrangler dev) against the installed node agent.
+
+on:
+  pull_request:
+    paths:
+      - "scripts/**"
+      - "node-agent/**"
+      - "src/**"
+      - "migrations/**"
+      - ".github/e2e/**"
+      - ".github/workflows/node-e2e.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  node-e2e:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      # Throwaway values for this ephemeral VM only.
+      NODE_API_SECRET: e2e-node-api-secret-0123456789abcdef0123456789
+      DATABASE_URL: postgres://nebula:nebula@127.0.0.1:5432/nebula_e2e
+      NEXT_TELEMETRY_DISABLED: "1"
+      WRANGLER_SEND_METRICS: "false"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+
+      - name: Start PostgreSQL (preinstalled on the runner)
+        run: |
+          sudo systemctl start postgresql.service
+          sudo -u postgres psql -qc "create user nebula with password 'nebula' superuser;" -c "create database nebula_e2e owner nebula;"
+          npm run db:migrate
+
+      - name: Install node (first run)
+        run: |
+          WAN_IF=$(ip -4 route show default | awk '{print $5; exit}')
+          HOST_IP=$(ip -4 -o addr show dev "$WAN_IF" | awk '{print $4; exit}' | cut -d/ -f1)
+          echo "HOST_IP=$HOST_IP" >> "$GITHUB_ENV"
+          sudo NODE_API_SECRET="$NODE_API_SECRET" NODE_ID=e2e-1 NODE_NAME="E2E 1" NODE_CITY=Runner NODE_COUNTRY_CODE=US \
+               PUBLIC_HOST="$HOST_IP" AGENT_EXPOSE=none ADMIN_CLIENT=wg USAGE_POLL_SECONDS=5 \
+               bash scripts/setup-free-node.sh
+
+      - name: Services are healthy
+        run: |
+          systemctl is-active wg-quick@wg0 xray nebula-agent
+          sudo wg show wg0
+          curl -fsS http://127.0.0.1:7070/healthz
+          sudo nebula-node status | tee /tmp/status.json
+          jq -e '.ok == true and .wireguard.up and .xray.active' /tmp/status.json
+          sudo ufw status verbose
+          sudo test -s /root/nebula-clients/admin.conf
+          sudo stat -c '%a %U' /etc/nebula-agent/agent.env /etc/wireguard/server_private.key /var/lib/nebula-agent/state.json
+
+      - name: Re-running the installer is idempotent
+        run: |
+          before=$(sudo sha256sum /etc/wireguard/server_private.key /etc/nebula-agent/agent.env /usr/local/etc/xray/config.json)
+          sudo bash scripts/setup-free-node.sh
+          after=$(sudo sha256sum /etc/wireguard/server_private.key /etc/nebula-agent/agent.env /usr/local/etc/xray/config.json)
+          diff <(echo "$before") <(echo "$after")
+          sudo nebula-node list | tee /tmp/list.txt
+          test "$(grep -c wireguard /tmp/list.txt)" = 1
+
+      - name: Real WireGuard client connects (network namespace)
+        run: |
+          sudo ip netns add cl
+          sudo ip link add veth-h type veth peer name veth-c
+          sudo ip link set veth-c netns cl
+          sudo ip addr add 192.168.233.1/30 dev veth-h && sudo ip link set veth-h up
+          sudo ip netns exec cl ip addr add 192.168.233.2/30 dev veth-c
+          sudo ip netns exec cl ip link set veth-c up
+          sudo ip netns exec cl ip link set lo up
+          sudo ip netns exec cl ip route add default via 192.168.233.1
+          sudo mkdir -p /etc/netns/cl && echo "nameserver 1.1.1.1" | sudo tee /etc/netns/cl/resolv.conf
+          # wg-quick's DNS= needs resolvconf; the namespace uses /etc/netns/cl/resolv.conf instead.
+          sudo sed -e '/^DNS =/d' -e 's/, ::\/0//' /root/nebula-clients/admin.conf | sudo tee /etc/wireguard/nbadmin.conf >/dev/null
+          sudo ip netns exec cl wg-quick up /etc/wireguard/nbadmin.conf
+          direct=$(curl -fsS --max-time 15 https://api.ipify.org)
+          tunneled=$(sudo ip netns exec cl curl -fsS --max-time 20 https://api.ipify.org)
+          echo "direct=$direct tunneled=$tunneled"
+          test -n "$tunneled" && test "$tunneled" = "$direct"   # egress via the node's NAT
+          sudo ip netns exec cl wg show
+          sudo wg show wg0 latest-handshakes | awk '$2 > 0 {found=1} END {exit !found}'
+
+      - name: VPN clients cannot reach cloud metadata or private ranges
+        run: |
+          if sudo ip netns exec cl curl -s --max-time 5 -H Metadata:true "http://169.254.169.254/metadata/instance?api-version=2021-02-01"; then
+            echo "metadata service reachable through the tunnel" >&2; exit 1
+          fi
+          if sudo ip netns exec cl curl -s --max-time 5 "http://${HOST_IP}:7070/healthz"; then
+            echo "agent reachable from VPN clients" >&2; exit 1
+          fi
+          sudo ip netns exec cl wg-quick down /etc/wireguard/nbadmin.conf
+
+      - name: Real VLESS + Reality client connects
+        run: |
+          LINK=$(sudo nebula-node add-vless e2e | grep -m1 '^vless://')
+          node .github/e2e/vless-client-config.mjs "$LINK" 10808 > /tmp/vless-client.json
+          /usr/local/bin/xray run -config /tmp/vless-client.json > /tmp/vless-client.log 2>&1 &
+          sleep 2
+          curl -fsS --noproxy '' --max-time 20 --socks5-hostname 127.0.0.1:10808 https://api.ipify.org
+          # Without the Reality key, port 443 looks like the real dl.google.com.
+          echo | openssl s_client -connect "${HOST_IP}:443" -servername dl.google.com 2>/dev/null | grep -i "subject=.*google"
+
+      - name: Dashboard Worker (workerd) provisions on the real node
+        run: |
+          set -euo pipefail
+          sudo grep -E '^REALITY_(PUBLIC_KEY|SHORT_ID)=' /etc/nebula-agent/agent.env > /tmp/reality.env
+          . /tmp/reality.env
+          WG_PUB=$(sudo cat /etc/wireguard/server_public.key)
+          # The agent listens on localhost only (AGENT_EXPOSE=none), so allow an http:// URL in this test DB.
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c "alter table nodes drop constraint nodes_agent_url_check" -c "
+            insert into nodes (id, name, city, country_code, agent_url, public_host, wg_port, wg_public_key,
+                               vless_port, reality_public_key, reality_short_id, reality_sni)
+            values ('e2e-1', 'E2E 1', 'Runner', 'US', 'http://127.0.0.1:7070', '$HOST_IP', 51820, '$WG_PUB',
+                    443, '$REALITY_PUBLIC_KEY', '$REALITY_SHORT_ID', 'dl.google.com')"
+          npm run build:cf
+          # Production keeps global_fetch_strictly_public; the local agent needs it off here.
+          sed 's/"global_fetch_strictly_public", //' wrangler.jsonc > wrangler.e2e.jsonc
+          printf 'DATABASE_URL=%s\nJWT_SECRET=%s\nNODE_API_SECRET=%s\nDEVICE_MONTHLY_QUOTA_GB=1\nNODE_ENV=development\n' \
+            "$DATABASE_URL" "e2e-jwt-secret-0123456789abcdef0123456789" "$NODE_API_SECRET" > .dev.vars
+          npx wrangler dev -c wrangler.e2e.jsonc --port 8787 --ip 127.0.0.1 > /tmp/wrangler.log 2>&1 &
+          for _ in $(seq 1 60); do curl -fsS http://127.0.0.1:8787/api/health && break; sleep 2; done
+          J=/tmp/jar; O='http://127.0.0.1:8787'
+          api() { curl -fsS -b $J -c $J -H 'content-type: application/json' -H "origin: $O" "$@"; }
+
+          api -X POST $O/api/auth/signup -d '{"email":"e2e@example.com","password":"e2e-strong-password"}'
+          curl -fsS $O/api/nodes | tee /tmp/nodes.json
+          jq -e '.nodes[0].online == true' /tmp/nodes.json
+
+          PRIV=$(wg genkey); PUB=$(echo "$PRIV" | wg pubkey)
+          api -X POST $O/api/devices -d "{\"name\":\"CI phone\",\"nodeId\":\"e2e-1\",\"protocol\":\"wireguard\",\"publicKey\":\"$PUB\"}" | tee /tmp/wg.json
+          sudo wg show wg0 allowed-ips | grep -F "$PUB"
+          WG_ID=$(jq -r .device.id /tmp/wg.json)
+          {
+            echo "[Interface]"; echo "PrivateKey = $PRIV"; echo "Address = $(jq -r .device.wireguard.address /tmp/wg.json)"; echo "MTU = 1280"
+            echo "[Peer]"; echo "PublicKey = $(jq -r .device.wireguard.serverPublicKey /tmp/wg.json)"
+            echo "Endpoint = $(jq -r '.device.wireguard.endpointHost + ":" + (.device.wireguard.endpointPort|tostring)' /tmp/wg.json)"
+            echo "AllowedIPs = 0.0.0.0/0"; echo "PersistentKeepalive = 25"
+          } | sudo tee /etc/wireguard/nbweb.conf >/dev/null
+          sudo ip netns exec cl wg-quick up /etc/wireguard/nbweb.conf
+          sudo ip netns exec cl curl -fsS --max-time 20 -o /dev/null "https://speed.cloudflare.com/__down?bytes=2000000"
+          sudo ip netns exec cl wg-quick down /etc/wireguard/nbweb.conf
+
+          api -X POST $O/api/devices -d '{"name":"CI laptop","nodeId":"e2e-1","protocol":"vless"}' | tee /tmp/vless.json
+          node .github/e2e/vless-client-config.mjs "$(jq -r .device.vless.link /tmp/vless.json)" 10809 > /tmp/vless-web.json
+          /usr/local/bin/xray run -config /tmp/vless-web.json > /tmp/vless-web.log 2>&1 &
+          sleep 2
+          curl -fsS --noproxy '' --max-time 20 --socks5-hostname 127.0.0.1:10809 -o /dev/null "https://speed.cloudflare.com/__down?bytes=2000000"
+
+          sleep 8   # USAGE_POLL_SECONDS=5
+          api $O/api/devices | tee /tmp/devices.json | jq '.devices[] | {name, protocol, usage}'
+          jq -e '[.devices[] | .usage.usedBytes > 1000000] | all' /tmp/devices.json
+          jq -e '[.devices[] | .usage.quotaBytes == 1073741824] | all' /tmp/devices.json
+
+          api -X DELETE "$O/api/devices/$WG_ID"
+          if sudo wg show wg0 allowed-ips | grep -F "$PUB"; then echo "revoked peer still present" >&2; exit 1; fi
+          VLESS_ID=$(jq -r .device.id /tmp/vless.json)
+          api -X DELETE "$O/api/devices/$VLESS_ID"
+          if sudo grep -q "$VLESS_ID" /usr/local/etc/xray/config.json; then echo "revoked VLESS client still configured" >&2; exit 1; fi
+          if curl -fsS --noproxy '' --max-time 10 --socks5-hostname 127.0.0.1:10809 -o /dev/null https://api.ipify.org; then
+            echo "revoked VLESS client can still connect" >&2; exit 1
+          fi
+
+      - name: Diagnostics
+        if: failure()
+        run: |
+          sudo journalctl -u nebula-agent -u xray -u wg-quick@wg0 --no-pager -n 120 || true
+          sudo ufw status verbose || true
+          sudo iptables -S | head -80 || true
+          sudo iptables -t nat -S || true
+          sudo cat /etc/nebula-agent/agent.env | sed 's/\(SECRET\|PRIVATE_KEY\)=.*/\1=<redacted>/' || true
+          tail -n 80 /tmp/wrangler.log /tmp/vless-client.log /tmp/vless-web.log 2>/dev/null || true

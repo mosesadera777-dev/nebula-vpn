@@ -90,6 +90,7 @@ setting REALITY_PRIVATE_KEY ""
 setting REALITY_PUBLIC_KEY ""
 setting REALITY_SHORT_ID ""
 setting CLIENT_DNS "1.1.1.1,1.0.0.1"
+setting USAGE_POLL_SECONDS "60"         # how often traffic counters are sampled
 setting ADMIN_CLIENT "wg"                # wg | vless | none — create a first client for the admin
 setting NEBULA_AGENT_SOURCE ""           # local path or https URL of nebula-agent.mjs
 setting NEBULA_AGENT_SHA256 ""           # optional checksum for a downloaded agent
@@ -126,6 +127,7 @@ validate REALITY_SNI "$REALITY_SNI" '^[A-Za-z0-9.-]+\.[A-Za-z]{2,}$'
 [[ -n $REALITY_DEST ]] || REALITY_DEST="${REALITY_SNI}:443"
 validate REALITY_DEST "$REALITY_DEST" '^[A-Za-z0-9.-]+:[0-9]{2,5}$'
 validate CLIENT_DNS "$CLIENT_DNS" '^[0-9a-fA-F.:, ]+$'
+validate USAGE_POLL_SECONDS "$USAGE_POLL_SECONDS" '^[0-9]{1,5}$'
 
 # ------------------------------------------------------------------------------------------------
 # Packages
@@ -153,7 +155,7 @@ dpkg-reconfigure -f noninteractive unattended-upgrades >/dev/null 2>&1 || true
 # ------------------------------------------------------------------------------------------------
 # Network facts
 # ------------------------------------------------------------------------------------------------
-WAN_IF=$(ip -4 route show default | awk '{for (i=1;i<=NF;i++) if ($i=="dev") {print $(i+1); exit}}')
+WAN_IF=$(ip -4 route show default | awk '{for (i=1;i<=NF;i++) if ($i=="dev") {print $(i+1); exit}}') || true
 [[ -n $WAN_IF ]] || die "could not detect the default network interface"
 if [[ -z $PUBLIC_HOST ]]; then
   for url in https://api.ipify.org https://ipv4.icanhazip.com https://ifconfig.me/ip; do
@@ -164,7 +166,8 @@ if [[ -z $PUBLIC_HOST ]]; then
   [[ -n $PUBLIC_HOST ]] || die "could not detect the public IPv4; set PUBLIC_HOST"
 fi
 validate PUBLIC_HOST "$PUBLIC_HOST" '^[A-Za-z0-9.-]+$'
-SSH_PORT=$(sshd -T 2>/dev/null | awk '$1=="port"{print $2; exit}')
+# `sshd -T` fails on hosts without OpenSSH; with pipefail that must not abort the install.
+SSH_PORT=$(sshd -T 2>/dev/null | awk '$1=="port"{print $2; exit}') || true
 SSH_PORT=${SSH_PORT:-22}
 
 if [[ $AGENT_EXPOSE == caddy ]]; then
@@ -335,7 +338,7 @@ TMP_ENV=$(mktemp)
   for key in NODE_API_SECRET NODE_ID NODE_NAME NODE_CITY NODE_COUNTRY_CODE PUBLIC_HOST CONTROL_PLANE_URL \
              AGENT_EXPOSE NODE_HOSTNAME AGENT_HTTPS_PORT AGENT_PUBLIC_URL ACME_EMAIL WG_PORT WG_SUBNET \
              ENABLE_XRAY VLESS_PORT REALITY_SNI REALITY_DEST REALITY_PRIVATE_KEY REALITY_PUBLIC_KEY \
-             REALITY_SHORT_ID CLIENT_DNS ADMIN_CLIENT; do
+             REALITY_SHORT_ID CLIENT_DNS USAGE_POLL_SECONDS ADMIN_CLIENT; do
     printf '%s=%s\n' "$key" "${!key}"
   done
   [[ -z $CF_TUNNEL_TOKEN ]] || printf 'CF_TUNNEL_TOKEN=%s\n' "$CF_TUNNEL_TOKEN"

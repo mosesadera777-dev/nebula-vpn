@@ -790,6 +790,16 @@ export function createRequestHandler(service, cfg, { nonces = new NonceCache(), 
 // CLI helpers
 // ---------------------------------------------------------------------------------------------
 
+export function formatBytes(n) {
+  const units = ["B", "KiB", "MiB", "GiB", "TiB"];
+  let i = 0;
+  while (n >= 1024 && i < units.length - 1) {
+    n /= 1024;
+    i++;
+  }
+  return `${i === 0 ? n : n.toFixed(2)} ${units[i]}`;
+}
+
 export function generateX25519() {
   const { publicKey, privateKey } = crypto.generateKeyPairSync("x25519");
   const b64 = (jwkField) => Buffer.from(jwkField, "base64url").toString("base64");
@@ -944,8 +954,8 @@ export async function main(argv = process.argv.slice(2)) {
       const rows = Object.values(devices);
       if (!rows.length) return console.log("no devices");
       for (const d of rows) {
-        const gb = (n) => (n / 1024 ** 3).toFixed(2);
-        console.log(`${d.id}  ${d.protocol.padEnd(9)} ${(d.ip ?? "-").padEnd(16)} ${gb(d.usedBytes)}/${d.quotaBytes ? gb(d.quotaBytes) : "∞"} GB${d.suspended ? "  SUSPENDED" : ""}`);
+        const quota = d.quotaBytes ? formatBytes(d.quotaBytes) : "unlimited";
+        console.log(`${d.id}  ${d.protocol.padEnd(9)} ${(d.ip ?? "-").padEnd(16)} ${formatBytes(d.usedBytes)} / ${quota}${d.suspended ? "  SUSPENDED" : ""}`);
       }
       return;
     }
