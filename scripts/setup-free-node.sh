@@ -95,6 +95,7 @@ setting ADMIN_CLIENT "wg"                # wg | vless | none — create a first 
 setting NEBULA_AGENT_SOURCE ""           # local path or https URL of nebula-agent.mjs
 setting NEBULA_AGENT_SHA256 ""           # optional checksum for a downloaded agent
 setting XRAY_UPGRADE "false"
+setting XRAY_VERSION ""                  # e.g. v26.11.9; empty = latest release
 
 validate() { [[ $2 =~ $3 ]] || die "$1 is invalid: '$2'"; }
 
@@ -118,6 +119,7 @@ NODE_COUNTRY_CODE=${NODE_COUNTRY_CODE^^}
 validate NODE_COUNTRY_CODE "$NODE_COUNTRY_CODE" '^([A-Z]{2})?$'
 validate WG_PORT "$WG_PORT" '^[0-9]{2,5}$'
 validate VLESS_PORT "$VLESS_PORT" '^[0-9]{2,5}$'
+validate XRAY_VERSION "$XRAY_VERSION" '^(v?[0-9]+\.[0-9]+\.[0-9]+[0-9A-Za-z.-]*)?$'
 validate AGENT_HTTPS_PORT "$AGENT_HTTPS_PORT" '^[0-9]{2,5}$'
 validate WG_SUBNET "$WG_SUBNET" '^10\.[0-9]{1,3}\.[0-9]{1,3}\.0/(1[6-9]|2[0-4])$'
 validate AGENT_EXPOSE "$AGENT_EXPOSE" '^(caddy|tunnel|none)$'
@@ -289,8 +291,24 @@ ufw reload >/dev/null
 if [[ $ENABLE_XRAY == true ]]; then
   if [[ ! -x /usr/local/bin/xray || $XRAY_UPGRADE == true ]]; then
     log "Installing Xray-core with the official installer…"
-    curl -fsSL https://github.com/XTLS/Xray-install/raw/main/install-release.sh -o /tmp/xray-install.sh
-    bash /tmp/xray-install.sh install >/dev/null
+    curl -fsSL --retry 3 --max-time 60 https://github.com/XTLS/Xray-install/raw/main/install-release.sh -o /tmp/xray-install.sh
+    # The official installer asks the GitHub API for the latest release, and that API allows only
+    # 60 anonymous requests per hour per IP (shared cloud IPs often hit it). Resolve the tag from the
+    # releases/latest redirect instead and pass it with --version, which skips the API call.
+    XRAY_TAG=$XRAY_VERSION
+    if [[ -z $XRAY_TAG ]]; then
+      XRAY_TAG=$(curl -fsS --max-time 20 -o /dev/null -w '%{redirect_url}' \
+                   https://github.com/XTLS/Xray-core/releases/latest 2>/dev/null \
+                 | sed -n 's#.*/tag/\(v[0-9][0-9A-Za-z.-]*\)$#\1#p') || XRAY_TAG=""
+    fi
+    XRAY_ARGS=(install)
+    [[ -z $XRAY_TAG ]] || XRAY_ARGS+=(--version "$XRAY_TAG")
+    for attempt in 1 2 3; do
+      bash /tmp/xray-install.sh "${XRAY_ARGS[@]}" >/dev/null && break
+      [[ $attempt -lt 3 ]] || die "Xray installation failed (set XRAY_VERSION=vX.Y.Z to pin a release)"
+      warn "Xray installation failed, retrying in $((attempt * 15))s…"
+      sleep $((attempt * 15))
+    done
     rm -f /tmp/xray-install.sh
   fi
   if [[ -z $REALITY_PRIVATE_KEY || -z $REALITY_PUBLIC_KEY ]]; then

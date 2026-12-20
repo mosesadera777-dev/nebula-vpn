@@ -247,6 +247,7 @@ Every setting is an environment variable. Values from a previous run are kept in
 | `CF_TUNNEL_TOKEN`, `AGENT_PUBLIC_URL` | — | For `AGENT_EXPOSE=tunnel`. Route the public hostname to `http://localhost:7070` |
 | `WG_PORT` / `WG_SUBNET` | `51820` / `10.66.0.0/22` | 1,021 client addresses per node |
 | `ENABLE_XRAY` / `VLESS_PORT` | `true` / `443` | VLESS + Reality listener |
+| `XRAY_VERSION` / `XRAY_UPGRADE` | latest / `false` | Pin an Xray-core release (`v26.11.9`), or set `XRAY_UPGRADE=true` to reinstall on a re-run |
 | `REALITY_SNI` / `REALITY_DEST` | `dl.google.com` / `<sni>:443` | The site Reality impersonates. Ideally pick a TLS 1.3 + HTTP/2 site hosted near your node. Avoid overused targets like `www.microsoft.com` or `www.apple.com`, which Xray warns about |
 | `USAGE_POLL_SECONDS` | `60` | How often the agent reads traffic counters and enforces quotas |
 | `ADMIN_CLIENT` | `wg` | First client to create: `wg`, `vless` or `none` |
