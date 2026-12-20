@@ -78,7 +78,9 @@ export class AgentClient {
         headers,
         body: body === undefined ? undefined : raw,
         signal: AbortSignal.timeout(this.timeoutMs),
-        redirect: "error",
+        // Never follow redirects (the signature covers one exact URL). "manual" works everywhere;
+        // a 3xx then fails the res.ok check below. Workers only accept "error" behind a compat flag.
+        redirect: "manual",
       });
     } catch (err) {
       const reason = err instanceof Error && err.name === "TimeoutError" ? "timed out" : "unreachable";

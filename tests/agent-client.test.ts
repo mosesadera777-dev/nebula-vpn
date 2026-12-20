@@ -19,6 +19,16 @@ describe("AgentClient", () => {
     const [url, init] = strictFetch.mock.calls[0] as unknown as [string, RequestInit];
     expect(url).toBe("https://node.example/v1/status");
     expect(new Headers(init.headers).get("x-nebula-signature")).toMatch(/^v1=[0-9a-f]{64}$/);
+    // workerd rejects redirect: "error" without a compatibility flag.
+    expect(init.redirect).toBe("manual");
+  });
+
+  it("refuses to follow redirects", async () => {
+    const redirecting = () => Promise.resolve(new Response(null, { status: 302, headers: { location: "https://evil.example/" } }));
+    await expect(new AgentClient("https://node.example", SECRET, redirecting).status()).rejects.toMatchObject({
+      message: "Node agent error: HTTP 302",
+      status: 302,
+    });
   });
 
   it("reports an unreachable agent without leaking the cause", async () => {
