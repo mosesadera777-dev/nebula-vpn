@@ -317,7 +317,7 @@ if [[ -z $NEBULA_AGENT_SOURCE && -f "$SCRIPT_DIR/../node-agent/nebula-agent.mjs"
   NEBULA_AGENT_SOURCE="$SCRIPT_DIR/../node-agent/nebula-agent.mjs"
 fi
 NEBULA_AGENT_SOURCE=${NEBULA_AGENT_SOURCE:-$DEFAULT_AGENT_URL}
-TMP_AGENT=$(mktemp)
+TMP_AGENT=$(mktemp --suffix=.mjs)
 if [[ $NEBULA_AGENT_SOURCE == https://* ]]; then
   curl -fsSL --max-time 60 "$NEBULA_AGENT_SOURCE" -o "$TMP_AGENT"
 else
