@@ -58,7 +58,9 @@ export class AgentClient {
   constructor(
     private baseUrl: string,
     private secret = nodeApiSecret(),
-    private fetcher: Fetcher = fetch,
+    // Wrapped, not `= fetch`: the Workers runtime throws "Illegal invocation" when fetch is
+    // called as a method of another object (this.fetcher(...)).
+    private fetcher: Fetcher = (input, init) => fetch(input, init),
     private timeoutMs = 6000,
   ) {}
 
@@ -80,6 +82,7 @@ export class AgentClient {
       });
     } catch (err) {
       const reason = err instanceof Error && err.name === "TimeoutError" ? "timed out" : "unreachable";
+      console.warn(`node agent ${method} ${this.baseUrl}${path} failed:`, err instanceof Error ? err.message : err);
       throw new AgentError(`Node agent ${reason}`, null);
     }
     const text = await res.text();

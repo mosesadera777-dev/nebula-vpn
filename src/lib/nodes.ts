@@ -81,7 +81,8 @@ export async function refreshStaleHealth(
       let status: AgentStatus | null = null;
       try {
         status = await clientFor(n).status();
-      } catch {
+      } catch (err) {
+        console.warn(`health check for node ${n.id} failed:`, err instanceof Error ? err.message : err);
         status = null;
       }
       const ok = Boolean(status?.ok);
