@@ -378,7 +378,11 @@ if [[ $ENABLE_XRAY == true ]]; then
     die "generated Xray config failed validation"
   fi
   install -d -m 755 "$(dirname "$XRAY_CONFIG")"
-  install -m 640 -o root -g nogroup "$TMP_XRAY" "$XRAY_CONFIG"
+  # The config holds the Reality private key: readable by root and by the user Xray runs as
+  # (recent official installers create an "xray" user; older ones use "nobody").
+  XRAY_USER=$(systemctl show -p User --value xray 2>/dev/null) || XRAY_USER=""
+  XRAY_GROUP=$(id -gn "${XRAY_USER:-root}" 2>/dev/null) || XRAY_GROUP=root
+  install -m 640 -o root -g "$XRAY_GROUP" "$TMP_XRAY" "$XRAY_CONFIG"
   rm -f "$TMP_XRAY"
   systemctl enable xray >/dev/null 2>&1
   systemctl restart xray
