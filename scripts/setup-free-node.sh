@@ -352,9 +352,13 @@ rm -f "$TMP_ENV"
 
 if [[ $ENABLE_XRAY == true ]]; then
   log "Writing Xray VLESS+Reality config (port ${VLESS_PORT}, SNI ${REALITY_SNI})…"
-  TMP_XRAY=$(mktemp)
+  # Xray picks the config format from the file extension, so keep .json.
+  TMP_XRAY=$(mktemp --suffix=.json)
   NEBULA_AGENT_ENV=$ENV_FILE node "$AGENT_DIR/nebula-agent.mjs" render-xray-config >"$TMP_XRAY"
-  /usr/local/bin/xray run -test -config "$TMP_XRAY" >/dev/null || die "generated Xray config failed validation"
+  if ! XRAY_TEST=$(/usr/local/bin/xray run -test -config "$TMP_XRAY" 2>&1); then
+    printf '%s\n' "$XRAY_TEST" >&2
+    die "generated Xray config failed validation"
+  fi
   install -d -m 755 "$(dirname "$XRAY_CONFIG")"
   install -m 640 -o root -g nogroup "$TMP_XRAY" "$XRAY_CONFIG"
   rm -f "$TMP_XRAY"
