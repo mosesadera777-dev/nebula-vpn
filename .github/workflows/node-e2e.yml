@@ -142,9 +142,22 @@ jobs:
             EXTRA=(CONTROL_PLANE_URL=https://localhost:8788 NODE_EXTRA_CA_CERTS="$E2E_DIR/control-plane-ca.pem"
                    ACME_CA=https://localhost:14000/dir ACME_CA_ROOT="$E2E_DIR/pebble-minica.pem")
           fi
+          SCRIPT=scripts/setup-free-node.sh
+          if [[ "${{ matrix.expose }}" == none ]]; then
+            # Like a first boot: install through the cloud-init script, which downloads this commit's
+            # installer and agent from GitHub, while another apt process holds the dpkg lock.
+            SCRIPT=scripts/oracle-cloud-init.sh
+            EXTRA=(CONTROL_PLANE_URL= NEBULA_REF="${{ github.event.pull_request.head.sha || github.sha }}")
+            sudo python3 -c 'import fcntl, time; f = open("/var/lib/dpkg/lock-frontend", "w"); fcntl.lockf(f, fcntl.LOCK_EX); time.sleep(60)' &
+            sleep 1
+          fi
           sudo NODE_API_SECRET="$NODE_API_SECRET" NODE_ID=e2e-1 NODE_NAME="E2E 1" NODE_CITY=Runner NODE_COUNTRY_CODE=US \
                PUBLIC_HOST="$HOST_IP" AGENT_EXPOSE=${{ matrix.expose }} ADMIN_CLIENT=wg USAGE_POLL_SECONDS=5 "${EXTRA[@]}" \
-               bash scripts/setup-free-node.sh | tee /tmp/install.log
+               bash "$SCRIPT" | tee /tmp/install.log
+          if [[ "${{ matrix.expose }}" == none ]]; then
+            grep -q "cloud-init finished" /tmp/install.log
+            sudo grep -q "is ready" /var/log/nebula-setup.log
+          fi
           if grep -q "registration failed" /tmp/install.log; then exit 1; fi
 
       - name: Client network namespace (traffic from outside the host)

@@ -143,7 +143,19 @@ validate USAGE_POLL_SECONDS "$USAGE_POLL_SECONDS" '^[0-9]{1,5}$'
 # Packages
 # ------------------------------------------------------------------------------------------------
 log "Installing packages (WireGuard, UFW, Node.js, qrencode)…"
-apt-get update -qq
+# On a first boot (for example from cloud-init), unattended-upgrades often holds the apt/dpkg
+# locks for a few minutes. Wait for them instead of failing; this also covers the NodeSource,
+# Xray and Caddy installers, which call apt themselves.
+cat >/etc/apt/apt.conf.d/90nebula-lock-timeout <<'EOF'
+// Managed by NebulaVPN setup-free-node.sh: wait up to 10 minutes for the dpkg lock.
+DPkg::Lock::Timeout "600";
+EOF
+for attempt in $(seq 1 20); do
+  apt-get update -qq && break
+  [[ $attempt -lt 20 ]] || die "apt-get update kept failing"
+  warn "apt-get update failed (another apt process may be running), retrying in 15s…"
+  sleep 15
+done
 apt-get install -y -qq --no-install-recommends \
   wireguard wireguard-tools ufw qrencode curl ca-certificates openssl iproute2 iptables unzip \
   unattended-upgrades >/dev/null

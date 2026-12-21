@@ -1,0 +1,117 @@
+name: Deploy
+
+# Deploys the dashboard to Cloudflare Workers (free plan): runs the database migrations, builds
+# the Worker with OpenNext, uploads it together with its secrets, and checks /api/health.
+#
+# Runs on every push to main and on demand (Actions → Deploy → Run workflow). Until the repository
+# secrets below exist it does nothing and says which ones are missing. Add them under
+# Settings → Secrets and variables → Actions → New repository secret:
+#
+#   CLOUDFLARE_API_TOKEN   API token with the "Edit Cloudflare Workers" template
+#   CLOUDFLARE_ACCOUNT_ID  Cloudflare dashboard → Workers & Pages → Account ID
+#   DATABASE_URL           Neon or Supabase connection string (postgres://…?sslmode=require)
+#   JWT_SECRET             at least 32 random characters:  openssl rand -base64 48
+#   NODE_API_SECRET        at least 32 random characters, also given to every node installer
+#
+# Optional: TURNSTILE_SECRET_KEY (secret) and TURNSTILE_SITE_KEY / APP_ORIGIN (repository variables).
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      DATABASE_URL: ${{ secrets.DATABASE_URL }}
+      JWT_SECRET: ${{ secrets.JWT_SECRET }}
+      NODE_API_SECRET: ${{ secrets.NODE_API_SECRET }}
+      TURNSTILE_SECRET_KEY: ${{ secrets.TURNSTILE_SECRET_KEY }}
+      TURNSTILE_SITE_KEY: ${{ vars.TURNSTILE_SITE_KEY }}
+      APP_ORIGIN: ${{ vars.APP_ORIGIN }}
+      NEXT_TELEMETRY_DISABLED: "1"
+      WRANGLER_SEND_METRICS: "false"
+    steps:
+      - name: Check configuration
+        id: config
+        run: |
+          missing=()
+          for name in CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID DATABASE_URL JWT_SECRET NODE_API_SECRET; do
+            [[ -n ${!name} ]] || missing+=("$name")
+          done
+          if (( ${#missing[@]} )); then
+            echo "::notice title=Deploy skipped::Add these repository secrets to deploy: ${missing[*]}"
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          for name in JWT_SECRET NODE_API_SECRET; do
+            (( $(printf %s "${!name}" | wc -c) >= 32 )) || { echo "::error::$name must be at least 32 characters"; exit 1; }
+          done
+          [[ $DATABASE_URL == postgres://* || $DATABASE_URL == postgresql://* ]] || { echo "::error::DATABASE_URL must start with postgres://"; exit 1; }
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        if: steps.config.outputs.ready == 'true'
+      - uses: actions/setup-node@v4
+        if: steps.config.outputs.ready == 'true'
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+        if: steps.config.outputs.ready == 'true'
+
+      - name: Migrate the database
+        if: steps.config.outputs.ready == 'true'
+        run: npm run db:migrate
+
+      - name: Build the Worker
+        if: steps.config.outputs.ready == 'true'
+        run: npm run build:cf
+
+      - name: Upload the Worker and its secrets
+        if: steps.config.outputs.ready == 'true'
+        run: |
+          set -o pipefail
+          umask 077
+          secrets="$RUNNER_TEMP/worker-secrets.json"
+          node -e '
+            const keys = ["DATABASE_URL", "JWT_SECRET", "NODE_API_SECRET", "TURNSTILE_SECRET_KEY"];
+            const out = Object.fromEntries(keys.filter((k) => process.env[k]).map((k) => [k, process.env[k]]));
+            require("fs").writeFileSync(process.argv[1], JSON.stringify(out));
+          ' "$secrets"
+          vars=()
+          [[ -z $TURNSTILE_SITE_KEY ]] || vars+=(--var "TURNSTILE_SITE_KEY:$TURNSTILE_SITE_KEY")
+          [[ -z $APP_ORIGIN ]] || vars+=(--var "APP_ORIGIN:$APP_ORIGIN")
+          npx wrangler deploy --secrets-file "$secrets" "${vars[@]}" 2>&1 | tee "$RUNNER_TEMP/deploy.log"
+          rm -f "$secrets"
+          url=$(grep -oE 'https://[A-Za-z0-9.-]+\.workers\.dev' "$RUNNER_TEMP/deploy.log" | head -1 || true)
+          echo "WORKER_URL=${APP_ORIGIN:-$url}" >> "$GITHUB_ENV"
+
+      - name: Check the deployment
+        if: steps.config.outputs.ready == 'true'
+        run: |
+          if [[ -z $WORKER_URL ]]; then echo "::warning::Could not find the Worker URL in the deploy output"; exit 0; fi
+          for _ in $(seq 1 20); do
+            if curl -fsS "$WORKER_URL/api/health" | tee /tmp/health.json; then break; fi
+            sleep 6
+          done
+          echo
+          jq -e '.ok == true and .db == "up"' /tmp/health.json
+          {
+            echo "### Dashboard deployed"
+            echo
+            echo "$WORKER_URL"
+            echo
+            echo "Install a node with CONTROL_PLANE_URL=$WORKER_URL and the same NODE_API_SECRET."
+          } >> "$GITHUB_STEP_SUMMARY"
