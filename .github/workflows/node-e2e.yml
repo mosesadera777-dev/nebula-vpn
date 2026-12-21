@@ -1,8 +1,12 @@
 name: Node E2E
 
-# Runs scripts/setup-free-node.sh on a real Ubuntu 24.04 VM (the GitHub runner) and tests the
-# result with real WireGuard and VLESS+Reality clients, then drives the dashboard Worker (in
-# workerd, via wrangler dev) against the installed node agent.
+# Runs scripts/setup-free-node.sh on real Ubuntu 24.04 VMs (GitHub runners) and tests the result
+# with real WireGuard and VLESS+Reality clients, then drives the dashboard Worker (in workerd, via
+# wrangler dev) against the installed node agent.
+#
+# The arm64 job mirrors a production Oracle A1 node: Oracle's image firewall, the agent behind
+# Caddy with a real ACME HTTP-01 certificate (from Pebble, Let's Encrypt's test server, because a
+# runner cannot be reached from the internet), and self-registration with the dashboard over HTTPS.
 
 on:
   pull_request:
@@ -27,19 +31,22 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: amd64 (generic VPS)
+          - name: amd64, agent on localhost
             runner: ubuntu-24.04
             oracle_firewall: false
+            expose: none
           # Oracle's Always Free A1 shape is arm64, and its images ship a REJECT-everything firewall.
-          - name: arm64 + Oracle image firewall
+          - name: arm64, Oracle firewall, Caddy HTTPS + self-registration
             runner: ubuntu-24.04-arm
             oracle_firewall: true
+            expose: caddy
     env:
       # Throwaway values for this ephemeral VM only.
       NODE_API_SECRET: e2e-node-api-secret-0123456789abcdef0123456789
       DATABASE_URL: postgres://nebula:nebula@127.0.0.1:5432/nebula_e2e
       NEXT_TELEMETRY_DISABLED: "1"
       WRANGLER_SEND_METRICS: "false"
+      E2E_DIR: /usr/local/share/nebula-e2e
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -56,6 +63,62 @@ jobs:
           sudo systemctl start postgresql.service
           sudo -u postgres psql -qc "create user nebula with password 'nebula' superuser;" -c "create database nebula_e2e owner nebula;"
           npm run db:migrate
+          WAN_IF=$(ip -4 route show default | awk '{print $5; exit}')
+          HOST_IP=$(ip -4 -o addr show dev "$WAN_IF" | awk '{print $4; exit}' | cut -d/ -f1)
+          echo "HOST_IP=$HOST_IP" >> "$GITHUB_ENV"
+          echo "NODE_HOSTNAME=${HOST_IP//./-}.sslip.io" >> "$GITHUB_ENV"
+          sudo install -d -m 755 "$E2E_DIR"
+
+      - name: Start Pebble (Let's Encrypt's ACME test server)
+        if: matrix.expose == 'caddy'
+        run: |
+          git clone -q --depth 1 https://github.com/letsencrypt/pebble /tmp/pebble
+          cd /tmp/pebble && go build -o pebble ./cmd/pebble
+          sudo install -m 644 test/certs/pebble.minica.pem "$E2E_DIR/pebble-minica.pem"
+          # HTTP-01 is validated for real: Pebble resolves <ip>.sslip.io and fetches the token from
+          # Caddy on port 80, exactly as Let's Encrypt does.
+          cat > cfg.json <<EOF
+          {"pebble": {"listenAddress": "127.0.0.1:14000", "managementListenAddress": "127.0.0.1:15000",
+            "certificate": "test/certs/localhost/cert.pem", "privateKey": "test/certs/localhost/key.pem",
+            "httpPort": 80, "tlsPort": 8443, "ocspResponderURL": "", "externalAccountBindingRequired": false}}
+          EOF
+          PEBBLE_VA_NOSLEEP=1 PEBBLE_WFE_NONCEREJECT=0 nohup ./pebble -config cfg.json > /tmp/pebble.log 2>&1 &
+          for _ in $(seq 1 30); do curl -fsS --cacert test/certs/pebble.minica.pem https://localhost:15000/roots/0 -o root.pem && break; sleep 1; done
+          # Clients trust Pebble's issuing root the way they trust Let's Encrypt's: curl through the
+          # system store, workerd (wrangler dev) through NODE_EXTRA_CA_CERTS.
+          sudo install -m 644 root.pem /usr/local/share/ca-certificates/pebble-e2e-root.crt
+          sudo install -m 644 root.pem "$E2E_DIR/pebble-root.pem"
+          sudo update-ca-certificates
+
+      - name: Start the dashboard Worker (workerd)
+        run: |
+          npm run build:cf
+          # Production keeps global_fetch_strictly_public; the node here has a private IP.
+          sed 's/"global_fetch_strictly_public", //' wrangler.jsonc > wrangler.e2e.jsonc
+          printf 'DATABASE_URL=%s\nJWT_SECRET=%s\nNODE_API_SECRET=%s\nDEVICE_MONTHLY_QUOTA_GB=1\nNODE_ENV=development\n' \
+            "$DATABASE_URL" "e2e-jwt-secret-0123456789abcdef0123456789" "$NODE_API_SECRET" > .dev.vars
+          [[ ! -f $E2E_DIR/pebble-root.pem ]] || export NODE_EXTRA_CA_CERTS="$E2E_DIR/pebble-root.pem"
+          nohup npx wrangler dev -c wrangler.e2e.jsonc --port 8787 --ip 127.0.0.1 > /tmp/wrangler.log 2>&1 &
+          for _ in $(seq 1 60); do curl -fsS http://127.0.0.1:8787/api/health && break; sleep 2; done
+          curl -fsS http://127.0.0.1:8787/api/health
+
+      - name: Serve the dashboard over HTTPS for node registration
+        if: matrix.expose == 'caddy'
+        run: |
+          # Nodes only register with an https:// control plane. Put a TLS proxy with a throwaway CA
+          # in front of wrangler dev (https://localhost:8788).
+          command -v socat >/dev/null || sudo apt-get install -y -qq socat
+          cd "$(mktemp -d)"
+          openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -subj "/CN=NebulaVPN E2E CA" \
+            -addext basicConstraints=critical,CA:true -addext keyUsage=critical,keyCertSign -keyout ca.key -out ca.pem
+          openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj /CN=localhost -keyout cp.key -out cp.csr
+          printf 'subjectAltName=DNS:localhost\nextendedKeyUsage=serverAuth\n' > ext.cnf
+          openssl x509 -req -in cp.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 1 -extfile ext.cnf -out cp.pem
+          cat cp.pem cp.key > cp-full.pem
+          sudo install -m 644 ca.pem "$E2E_DIR/control-plane-ca.pem"
+          nohup socat "openssl-listen:8788,reuseaddr,fork,cert=$PWD/cp-full.pem,verify=0" tcp:127.0.0.1:8787 > /tmp/socat.log 2>&1 &
+          sleep 1
+          curl -fsS --cacert ca.pem https://localhost:8788/api/health
 
       - name: Simulate Oracle Cloud's default image firewall
         if: matrix.oracle_firewall
@@ -73,12 +136,43 @@ jobs:
 
       - name: Install node (first run)
         run: |
-          WAN_IF=$(ip -4 route show default | awk '{print $5; exit}')
-          HOST_IP=$(ip -4 -o addr show dev "$WAN_IF" | awk '{print $4; exit}' | cut -d/ -f1)
-          echo "HOST_IP=$HOST_IP" >> "$GITHUB_ENV"
+          set -o pipefail
+          EXTRA=()
+          if [[ "${{ matrix.expose }}" == caddy ]]; then
+            EXTRA=(CONTROL_PLANE_URL=https://localhost:8788 NODE_EXTRA_CA_CERTS="$E2E_DIR/control-plane-ca.pem"
+                   ACME_CA=https://localhost:14000/dir ACME_CA_ROOT="$E2E_DIR/pebble-minica.pem")
+          fi
+          SCRIPT=scripts/setup-free-node.sh
+          if [[ "${{ matrix.expose }}" == none ]]; then
+            # Like a first boot: install through the cloud-init script, which downloads this commit's
+            # installer and agent from GitHub, while another apt process holds the dpkg lock.
+            SCRIPT=scripts/oracle-cloud-init.sh
+            EXTRA=(CONTROL_PLANE_URL= NEBULA_REF="${{ github.event.pull_request.head.sha || github.sha }}")
+            sudo python3 -c 'import fcntl, time; f = open("/var/lib/dpkg/lock-frontend", "w"); fcntl.lockf(f, fcntl.LOCK_EX); time.sleep(60)' &
+            sleep 1
+          fi
           sudo NODE_API_SECRET="$NODE_API_SECRET" NODE_ID=e2e-1 NODE_NAME="E2E 1" NODE_CITY=Runner NODE_COUNTRY_CODE=US \
-               PUBLIC_HOST="$HOST_IP" AGENT_EXPOSE=none ADMIN_CLIENT=wg USAGE_POLL_SECONDS=5 \
-               bash scripts/setup-free-node.sh
+               PUBLIC_HOST="$HOST_IP" AGENT_EXPOSE=${{ matrix.expose }} ADMIN_CLIENT=wg USAGE_POLL_SECONDS=5 "${EXTRA[@]}" \
+               bash "$SCRIPT" | tee /tmp/install.log
+          if [[ "${{ matrix.expose }}" == none ]]; then
+            grep -q "cloud-init finished" /tmp/install.log
+            sudo grep -q "is ready" /var/log/nebula-setup.log
+          fi
+          if grep -q "registration failed" /tmp/install.log; then exit 1; fi
+
+      - name: Client network namespace (traffic from outside the host)
+        run: |
+          # Traffic from the host to its own IP uses lo and skips the INPUT firewall, so clients
+          # run in the "cl" namespace behind a veth pair.
+          sudo ip netns add cl
+          sudo ip link add veth-h type veth peer name veth-c
+          sudo ip link set veth-c netns cl
+          sudo ip addr add 192.168.233.1/30 dev veth-h && sudo ip link set veth-h up
+          sudo ip netns exec cl ip addr add 192.168.233.2/30 dev veth-c
+          sudo ip netns exec cl ip link set veth-c up
+          sudo ip netns exec cl ip link set lo up
+          sudo ip netns exec cl ip route add default via 192.168.233.1
+          sudo mkdir -p /etc/netns/cl && echo "nameserver 1.1.1.1" | sudo tee /etc/netns/cl/resolv.conf
 
       - name: Services are healthy
         run: |
@@ -91,6 +185,24 @@ jobs:
           sudo test -s /root/nebula-clients/admin.conf
           sudo stat -c '%a %U' /etc/nebula-agent/agent.env /etc/wireguard/server_private.key /var/lib/nebula-agent/state.json
 
+      - name: Agent API is served by Caddy with an ACME certificate, and the node registered itself
+        if: matrix.expose == 'caddy'
+        run: |
+          U="https://${NODE_HOSTNAME}:8443"
+          # The namespace has no DNS of its own (only VPN traffic is routed), so pin the name.
+          R=(--resolve "${NODE_HOSTNAME}:8443:${HOST_IP}")
+          for _ in $(seq 1 30); do sudo ip netns exec cl curl -fsS "${R[@]}" "$U/healthz" && break; sleep 2; done
+          sudo ip netns exec cl curl -fsS "${R[@]}" "$U/healthz"   # from outside the host, through the firewall
+          curl -fsS "$U/healthz"   # and by name, as the dashboard resolves it
+          echo | openssl s_client -connect "${HOST_IP}:8443" -servername "$NODE_HOSTNAME" 2>/dev/null \
+            | openssl x509 -noout -issuer -ext subjectAltName | tee /tmp/cert.txt
+          grep -q "Pebble" /tmp/cert.txt && grep -q "DNS:${NODE_HOSTNAME}" /tmp/cert.txt
+          test "$(curl -s -o /dev/null -w '%{http_code}' "$U/v1/status")" = 401   # unsigned calls are refused
+          test "$(curl -s -o /dev/null -w '%{http_code}' "$U/v1/status?x" -H 'x-nebula-signature: v1=00')" = 401
+          sudo ufw status | grep -E '^(80|8443)/tcp'
+          test "$(psql "$DATABASE_URL" -tAc "select agent_url from nodes where id = 'e2e-1'")" = "$U"
+          psql "$DATABASE_URL" -tAc "select wg_public_key from nodes where id = 'e2e-1'" | grep -Fx "$(sudo cat /etc/wireguard/server_public.key)"
+
       - name: Oracle firewall was handed over to UFW
         if: matrix.oracle_firewall
         run: |
@@ -101,24 +213,22 @@ jobs:
 
       - name: Re-running the installer is idempotent
         run: |
-          before=$(sudo sha256sum /etc/wireguard/server_private.key /etc/nebula-agent/agent.env /usr/local/etc/xray/config.json)
-          sudo bash scripts/setup-free-node.sh
-          after=$(sudo sha256sum /etc/wireguard/server_private.key /etc/nebula-agent/agent.env /usr/local/etc/xray/config.json)
+          files="/etc/wireguard/server_private.key /etc/nebula-agent/agent.env /usr/local/etc/xray/config.json"
+          [[ "${{ matrix.expose }}" != caddy ]] || files="$files /etc/caddy/Caddyfile"
+          before=$(sudo sha256sum $files)
+          # Saved settings are reused; only the throwaway control-plane CA is passed again.
+          EXTRA=()
+          [[ ! -f $E2E_DIR/control-plane-ca.pem ]] || EXTRA=(NODE_EXTRA_CA_CERTS="$E2E_DIR/control-plane-ca.pem")
+          set -o pipefail
+          sudo "${EXTRA[@]}" bash scripts/setup-free-node.sh | tee /tmp/install2.log
+          if grep -q "registration failed" /tmp/install2.log; then exit 1; fi
+          after=$(sudo sha256sum $files)
           diff <(echo "$before") <(echo "$after")
           sudo nebula-node list | tee /tmp/list.txt
           test "$(grep -c wireguard /tmp/list.txt)" = 1
 
       - name: Real WireGuard client connects (network namespace)
         run: |
-          sudo ip netns add cl
-          sudo ip link add veth-h type veth peer name veth-c
-          sudo ip link set veth-c netns cl
-          sudo ip addr add 192.168.233.1/30 dev veth-h && sudo ip link set veth-h up
-          sudo ip netns exec cl ip addr add 192.168.233.2/30 dev veth-c
-          sudo ip netns exec cl ip link set veth-c up
-          sudo ip netns exec cl ip link set lo up
-          sudo ip netns exec cl ip route add default via 192.168.233.1
-          sudo mkdir -p /etc/netns/cl && echo "nameserver 1.1.1.1" | sudo tee /etc/netns/cl/resolv.conf
           # wg-quick's DNS= needs resolvconf; the namespace uses /etc/netns/cl/resolv.conf instead.
           sudo sed -e '/^DNS =/d' -e 's/, ::\/0//' /root/nebula-clients/admin.conf | sudo tee /etc/wireguard/nbadmin.conf >/dev/null
           sudo ip netns exec cl wg-quick up /etc/wireguard/nbadmin.conf
@@ -141,8 +251,6 @@ jobs:
 
       - name: Real VLESS + Reality client connects
         run: |
-          # The client runs in the "cl" namespace so it reaches port 443 from outside the host
-          # (traffic from the host to its own IP would use lo and skip the INPUT firewall).
           LINK=$(sudo nebula-node add-vless e2e | grep -m1 '^vless://')
           node .github/e2e/vless-client-config.mjs "$LINK" 10808 > /tmp/vless-client.json
           sudo ip netns exec cl /usr/local/bin/xray run -config /tmp/vless-client.json > /tmp/vless-client.log 2>&1 &
@@ -159,19 +267,16 @@ jobs:
           sudo grep -E '^REALITY_(PUBLIC_KEY|SHORT_ID)=' /etc/nebula-agent/agent.env > /tmp/reality.env
           . /tmp/reality.env
           WG_PUB=$(sudo cat /etc/wireguard/server_public.key)
-          # The agent listens on localhost only (AGENT_EXPOSE=none), so allow an http:// URL in this test DB.
-          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c "alter table nodes drop constraint nodes_agent_url_check" -c "
-            insert into nodes (id, name, city, country_code, agent_url, public_host, wg_port, wg_public_key,
-                               vless_port, reality_public_key, reality_short_id, reality_sni)
-            values ('e2e-1', 'E2E 1', 'Runner', 'US', 'http://127.0.0.1:7070', '$HOST_IP', 51820, '$WG_PUB',
-                    443, '$REALITY_PUBLIC_KEY', '$REALITY_SHORT_ID', 'dl.google.com')"
-          npm run build:cf
-          # Production keeps global_fetch_strictly_public; the local agent needs it off here.
-          sed 's/"global_fetch_strictly_public", //' wrangler.jsonc > wrangler.e2e.jsonc
-          printf 'DATABASE_URL=%s\nJWT_SECRET=%s\nNODE_API_SECRET=%s\nDEVICE_MONTHLY_QUOTA_GB=1\nNODE_ENV=development\n' \
-            "$DATABASE_URL" "e2e-jwt-secret-0123456789abcdef0123456789" "$NODE_API_SECRET" > .dev.vars
-          npx wrangler dev -c wrangler.e2e.jsonc --port 8787 --ip 127.0.0.1 > /tmp/wrangler.log 2>&1 &
-          for _ in $(seq 1 60); do curl -fsS http://127.0.0.1:8787/api/health && break; sleep 2; done
+          if [[ "${{ matrix.expose }}" == none ]]; then
+            # The agent listens on localhost only, so allow an http:// URL in this test DB.
+            psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c "alter table nodes drop constraint nodes_agent_url_check" -c "
+              insert into nodes (id, name, city, country_code, agent_url, public_host, wg_port, wg_public_key,
+                                 vless_port, reality_public_key, reality_short_id, reality_sni)
+              values ('e2e-1', 'E2E 1', 'Runner', 'US', 'http://127.0.0.1:7070', '$HOST_IP', 51820, '$WG_PUB',
+                      443, '$REALITY_PUBLIC_KEY', '$REALITY_SHORT_ID', 'dl.google.com')"
+          fi
+          # With Caddy, the node row came from self-registration and the Worker reaches the agent
+          # at https://<ip>.sslip.io:8443 through the certificate Caddy obtained.
           J=/tmp/jar; O='http://127.0.0.1:8787'
           api() { curl -fsS -b $J -c $J -H 'content-type: application/json' -H "origin: $O" "$@"; }
 
@@ -216,10 +321,11 @@ jobs:
       - name: Diagnostics
         if: failure()
         run: |
-          sudo journalctl -u nebula-agent -u xray -u wg-quick@wg0 --no-pager -n 120 || true
+          sudo journalctl -u nebula-agent -u xray -u wg-quick@wg0 -u caddy --no-pager -n 150 || true
           sudo ufw status verbose || true
           sudo iptables -S | head -80 || true
           systemctl status netfilter-persistent --no-pager 2>/dev/null | head -5 || true
           sudo iptables -t nat -S || true
           sudo cat /etc/nebula-agent/agent.env | sed 's/\(SECRET\|PRIVATE_KEY\)=.*/\1=<redacted>/' || true
-          tail -n 80 /tmp/wrangler.log /tmp/vless-client.log /tmp/vless-web.log 2>/dev/null || true
+          sudo cat /etc/caddy/Caddyfile 2>/dev/null || true
+          tail -n 80 /tmp/wrangler.log /tmp/pebble.log /tmp/socat.log /tmp/vless-client.log /tmp/vless-web.log 2>/dev/null || true

@@ -92,6 +92,31 @@ version of this app, and existing users keep their passwords.
 
 ### 2. Deploy the dashboard to Cloudflare Workers
 
+There are two ways: let GitHub Actions deploy it (no tools on your computer), or deploy from your
+own machine with Wrangler. Either way, first open **Workers & Pages** once in the Cloudflare
+dashboard so your free `<you>.workers.dev` subdomain exists.
+
+#### Option A: automatic deploys from GitHub Actions
+
+Fork or push this repository to GitHub, then add these under **Settings → Secrets and variables →
+Actions → New repository secret**:
+
+| Secret | Value |
+| --- | --- |
+| `CLOUDFLARE_API_TOKEN` | Cloudflare → My Profile → API Tokens → Create Token → template **Edit Cloudflare Workers** |
+| `CLOUDFLARE_ACCOUNT_ID` | Cloudflare → Workers & Pages → **Account ID** (right-hand side) |
+| `DATABASE_URL` | The connection string from step 1 |
+| `JWT_SECRET` | Output of `openssl rand -hex 32` |
+| `NODE_API_SECRET` | Output of `openssl rand -hex 32`. Keep a copy: every node installer needs it |
+
+Then open **Actions → Deploy → Run workflow**. The workflow migrates the database, builds the
+Worker, uploads it with its secrets and checks `/api/health`. The run summary shows your
+dashboard URL. After that, every push to `main` redeploys. Until the secrets exist, the workflow
+skips itself and lists what is missing. Optional extras: a `TURNSTILE_SECRET_KEY` secret, plus
+`TURNSTILE_SITE_KEY` and `APP_ORIGIN` as repository **variables**.
+
+#### Option B: deploy from your machine
+
 ```bash
 npx wrangler login
 ```
@@ -149,7 +174,8 @@ Add `"TURNSTILE_SITE_KEY": "<site key>"` to `vars` in `wrangler.jsonc` and redep
    - **Image:** Canonical Ubuntu 24.04.
    - **Shape:** `VM.Standard.A1.Flex` (Ampere, Always Free eligible), for example 2 OCPUs / 12 GB.
      If A1 capacity is unavailable in your region, `VM.Standard.E2.1.Micro` also works.
-   - Add your SSH public key and create the instance. Note its **public IP**.
+   - Add your SSH public key. For the hands-free install described in step 3, paste the cloud-init
+     script now. Create the instance and note its **public IP**.
 2. Open the ports in the cloud firewall. Go to **Networking → Virtual cloud networks → your VCN
    → Security Lists → Default Security List → Add Ingress Rules** (source `0.0.0.0/0`):
 
@@ -187,7 +213,15 @@ Add `"TURNSTILE_SITE_KEY": "<site key>"` to `vars` in `wrangler.jsonc` and redep
    The update replaces the whole rule list, which is why the script reads the current rules
    first. Check `ingress.json` before running the last line if you have custom rules.
 
-3. SSH in and run the installer with the same `NODE_API_SECRET` as the dashboard:
+3. Install the node. **Either** let it install itself at first boot: when creating the instance,
+   open **Show advanced options → Management → Paste cloud-init script**, paste
+   [`scripts/oracle-cloud-init.sh`](scripts/oracle-cloud-init.sh) and fill in the values at its
+   top (`CONTROL_PLANE_URL`, `NODE_API_SECRET`, node id/name/location). The node shows up in the
+   dashboard about 5 minutes after boot; the log is in `/var/log/nebula-setup.log`. You still need
+   the ports from step 2. Cloud-init data stays readable from the instance metadata service inside
+   the server, so if you prefer that the secret is never stored there, use SSH instead.
+
+   **Or** SSH in and run the installer with the same `NODE_API_SECRET` as the dashboard:
 
    ```bash
    ssh ubuntu@<public-ip>
@@ -244,6 +278,8 @@ Every setting is an environment variable. Values from a previous run are kept in
 | `PUBLIC_HOST` | auto-detected IPv4 | Address that clients connect to |
 | `AGENT_EXPOSE` | `caddy` | `caddy` (HTTPS on `:8443`), `tunnel` (Cloudflare Tunnel) or `none` |
 | `NODE_HOSTNAME` | `<ip-with-dashes>.sslip.io` | TLS hostname for the agent. Use your own domain if you have one |
+| `ACME_EMAIL` | — | Optional contact address for Let's Encrypt expiry notices |
+| `ACME_CA` / `ACME_CA_ROOT` | Let's Encrypt | Another ACME server for the agent certificate, such as Let's Encrypt staging (`https://acme-staging-v02.api.letsencrypt.org/directory`). `ACME_CA_ROOT` is a PEM file to trust for a private ACME server |
 | `CF_TUNNEL_TOKEN`, `AGENT_PUBLIC_URL` | — | For `AGENT_EXPOSE=tunnel`. Route the public hostname to `http://localhost:7070` |
 | `WG_PORT` / `WG_SUBNET` | `51820` / `10.66.0.0/22` | 1,021 client addresses per node |
 | `ENABLE_XRAY` / `VLESS_PORT` | `true` / `443` | VLESS + Reality listener |

@@ -38,4 +38,4 @@ jobs:
       - name: Build Cloudflare Worker bundle
         run: npm run build:cf
       - name: Lint node installer
-        run: shellcheck -S style scripts/setup-free-node.sh
+        run: shellcheck -S style scripts/*.sh
