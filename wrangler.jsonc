@@ -2,7 +2,9 @@
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "nebula-vpn",
   "main": ".open-next/worker.js",
-  "compatibility_date": "2024-12-30",
+  "compatibility_date": "2025-06-01",
+  // nodejs_compat: postgres.js (Supabase / any Postgres) over cloudflare:sockets.
+  // global_fetch_strictly_public: the Worker can never be tricked into fetching private IPs.
   "compatibility_flags": ["nodejs_compat", "global_fetch_strictly_public", "no_handle_cross_request_promise_resolution"],
   "assets": {
     "directory": ".open-next/assets",
@@ -10,5 +12,13 @@
   },
   "observability": {
     "enabled": true
+  },
+  // Non-secret settings. Secrets (DATABASE_URL, JWT_SECRET, NODE_API_SECRET, TURNSTILE_SECRET_KEY)
+  // are set with `npx wrangler secret put <NAME>` and never committed.
+  "vars": {
+    "MAX_DEVICES_PER_USER": "5",
+    "DEVICE_MONTHLY_QUOTA_GB": "100",
+    "SIGNUPS_ENABLED": "true",
+    "PASSWORD_HASH_ITERATIONS": "100000"
   }
 }
