@@ -244,6 +244,8 @@ Every setting is an environment variable. Values from a previous run are kept in
 | `PUBLIC_HOST` | auto-detected IPv4 | Address that clients connect to |
 | `AGENT_EXPOSE` | `caddy` | `caddy` (HTTPS on `:8443`), `tunnel` (Cloudflare Tunnel) or `none` |
 | `NODE_HOSTNAME` | `<ip-with-dashes>.sslip.io` | TLS hostname for the agent. Use your own domain if you have one |
+| `ACME_EMAIL` | — | Optional contact address for Let's Encrypt expiry notices |
+| `ACME_CA` / `ACME_CA_ROOT` | Let's Encrypt | Another ACME server for the agent certificate, such as Let's Encrypt staging (`https://acme-staging-v02.api.letsencrypt.org/directory`). `ACME_CA_ROOT` is a PEM file to trust for a private ACME server |
 | `CF_TUNNEL_TOKEN`, `AGENT_PUBLIC_URL` | — | For `AGENT_EXPOSE=tunnel`. Route the public hostname to `http://localhost:7070` |
 | `WG_PORT` / `WG_SUBNET` | `51820` / `10.66.0.0/22` | 1,021 client addresses per node |
 | `ENABLE_XRAY` / `VLESS_PORT` | `true` / `443` | VLESS + Reality listener |
