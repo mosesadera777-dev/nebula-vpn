@@ -20,8 +20,20 @@ permissions:
 
 jobs:
   node-e2e:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: amd64 (generic VPS)
+            runner: ubuntu-24.04
+            oracle_firewall: false
+          # Oracle's Always Free A1 shape is arm64, and its images ship a REJECT-everything firewall.
+          - name: arm64 + Oracle image firewall
+            runner: ubuntu-24.04-arm
+            oracle_firewall: true
     env:
       # Throwaway values for this ephemeral VM only.
       NODE_API_SECRET: e2e-node-api-secret-0123456789abcdef0123456789
@@ -36,11 +48,28 @@ jobs:
           cache: npm
       - run: npm ci
 
-      - name: Start PostgreSQL (preinstalled on the runner)
+      - name: Start PostgreSQL
         run: |
+          # Preinstalled on the x64 image; the arm64 image may not have it.
+          command -v jq >/dev/null || sudo apt-get install -y -qq jq
+          systemctl cat postgresql.service >/dev/null 2>&1 || sudo apt-get install -y -qq postgresql
           sudo systemctl start postgresql.service
           sudo -u postgres psql -qc "create user nebula with password 'nebula' superuser;" -c "create database nebula_e2e owner nebula;"
           npm run db:migrate
+
+      - name: Simulate Oracle Cloud's default image firewall
+        if: matrix.oracle_firewall
+        run: |
+          # Oracle's Ubuntu images have iptables-persistent (which conflicts with ufw) and REJECT rules.
+          sudo apt-get purge -y -qq ufw >/dev/null 2>&1 || true
+          echo 'iptables-persistent iptables-persistent/autosave_v4 boolean false' | sudo debconf-set-selections
+          echo 'iptables-persistent iptables-persistent/autosave_v6 boolean false' | sudo debconf-set-selections
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq iptables-persistent >/dev/null
+          sudo cp .github/e2e/oracle-rules.v4 /etc/iptables/rules.v4
+          sudo systemctl enable netfilter-persistent
+          sudo systemctl restart netfilter-persistent
+          sudo iptables -S INPUT | grep -- '--reject-with icmp-host-prohibited'
+          sudo iptables -S FORWARD | grep -- '--reject-with icmp-host-prohibited'
 
       - name: Install node (first run)
         run: |
@@ -61,6 +90,14 @@ jobs:
           sudo ufw status verbose
           sudo test -s /root/nebula-clients/admin.conf
           sudo stat -c '%a %U' /etc/nebula-agent/agent.env /etc/wireguard/server_private.key /var/lib/nebula-agent/state.json
+
+      - name: Oracle firewall was handed over to UFW
+        if: matrix.oracle_firewall
+        run: |
+          if systemctl is-enabled netfilter-persistent 2>/dev/null; then echo "netfilter-persistent still enabled" >&2; exit 1; fi
+          sudo test -s /etc/iptables/rules.v4.nebula-backup
+          if sudo iptables -S | grep -- 'icmp-host-prohibited'; then echo "Oracle REJECT rules still active" >&2; exit 1; fi
+          systemctl is-active ufw
 
       - name: Re-running the installer is idempotent
         run: |
@@ -104,13 +141,17 @@ jobs:
 
       - name: Real VLESS + Reality client connects
         run: |
+          # The client runs in the "cl" namespace so it reaches port 443 from outside the host
+          # (traffic from the host to its own IP would use lo and skip the INPUT firewall).
           LINK=$(sudo nebula-node add-vless e2e | grep -m1 '^vless://')
           node .github/e2e/vless-client-config.mjs "$LINK" 10808 > /tmp/vless-client.json
-          /usr/local/bin/xray run -config /tmp/vless-client.json > /tmp/vless-client.log 2>&1 &
+          sudo ip netns exec cl /usr/local/bin/xray run -config /tmp/vless-client.json > /tmp/vless-client.log 2>&1 &
           sleep 2
-          curl -fsS --noproxy '' --max-time 20 --socks5-hostname 127.0.0.1:10808 https://api.ipify.org
+          via_vless=$(sudo ip netns exec cl curl -fsS --noproxy '' --max-time 20 --socks5-hostname 127.0.0.1:10808 https://api.ipify.org)
+          test "$via_vless" = "$(curl -fsS --max-time 15 https://api.ipify.org)"
           # Without the Reality key, port 443 looks like the real dl.google.com.
-          echo | openssl s_client -connect "${HOST_IP}:443" -servername dl.google.com 2>/dev/null | grep -i "subject=.*google"
+          echo | sudo ip netns exec cl openssl s_client -connect "${HOST_IP}:443" -servername dl.google.com 2>/dev/null \
+            | grep -i "subject=.*google"
 
       - name: Dashboard Worker (workerd) provisions on the real node
         run: |
@@ -178,6 +219,7 @@ jobs:
           sudo journalctl -u nebula-agent -u xray -u wg-quick@wg0 --no-pager -n 120 || true
           sudo ufw status verbose || true
           sudo iptables -S | head -80 || true
+          systemctl status netfilter-persistent --no-pager 2>/dev/null | head -5 || true
           sudo iptables -t nat -S || true
           sudo cat /etc/nebula-agent/agent.env | sed 's/\(SECRET\|PRIVATE_KEY\)=.*/\1=<redacted>/' || true
           tail -n 80 /tmp/wrangler.log /tmp/vless-client.log /tmp/vless-web.log 2>/dev/null || true
