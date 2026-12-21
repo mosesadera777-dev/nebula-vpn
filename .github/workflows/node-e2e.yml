@@ -173,8 +173,11 @@ jobs:
         if: matrix.expose == 'caddy'
         run: |
           U="https://${NODE_HOSTNAME}:8443"
-          for _ in $(seq 1 30); do sudo ip netns exec cl curl -fsS "$U/healthz" && break; sleep 2; done
-          sudo ip netns exec cl curl -fsS "$U/healthz"   # from outside the host, through the firewall
+          # The namespace has no DNS of its own (only VPN traffic is routed), so pin the name.
+          R=(--resolve "${NODE_HOSTNAME}:8443:${HOST_IP}")
+          for _ in $(seq 1 30); do sudo ip netns exec cl curl -fsS "${R[@]}" "$U/healthz" && break; sleep 2; done
+          sudo ip netns exec cl curl -fsS "${R[@]}" "$U/healthz"   # from outside the host, through the firewall
+          curl -fsS "$U/healthz"   # and by name, as the dashboard resolves it
           echo | openssl s_client -connect "${HOST_IP}:8443" -servername "$NODE_HOSTNAME" 2>/dev/null \
             | openssl x509 -noout -issuer -ext subjectAltName | tee /tmp/cert.txt
           grep -q "Pebble" /tmp/cert.txt && grep -q "DNS:${NODE_HOSTNAME}" /tmp/cert.txt
