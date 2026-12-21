@@ -69,6 +69,27 @@ jobs:
           echo "NODE_HOSTNAME=${HOST_IP//./-}.sslip.io" >> "$GITHUB_ENV"
           sudo install -d -m 755 "$E2E_DIR"
 
+      - name: Start Pebble (Let's Encrypt's ACME test server)
+        if: matrix.expose == 'caddy'
+        run: |
+          git clone -q --depth 1 https://github.com/letsencrypt/pebble /tmp/pebble
+          cd /tmp/pebble && go build -o pebble ./cmd/pebble
+          sudo install -m 644 test/certs/pebble.minica.pem "$E2E_DIR/pebble-minica.pem"
+          # HTTP-01 is validated for real: Pebble resolves <ip>.sslip.io and fetches the token from
+          # Caddy on port 80, exactly as Let's Encrypt does.
+          cat > cfg.json <<EOF
+          {"pebble": {"listenAddress": "127.0.0.1:14000", "managementListenAddress": "127.0.0.1:15000",
+            "certificate": "test/certs/localhost/cert.pem", "privateKey": "test/certs/localhost/key.pem",
+            "httpPort": 80, "tlsPort": 8443, "ocspResponderURL": "", "externalAccountBindingRequired": false}}
+          EOF
+          PEBBLE_VA_NOSLEEP=1 PEBBLE_WFE_NONCEREJECT=0 nohup ./pebble -config cfg.json > /tmp/pebble.log 2>&1 &
+          for _ in $(seq 1 30); do curl -fsS --cacert test/certs/pebble.minica.pem https://localhost:15000/roots/0 -o root.pem && break; sleep 1; done
+          # Clients trust Pebble's issuing root the way they trust Let's Encrypt's: curl through the
+          # system store, workerd (wrangler dev) through NODE_EXTRA_CA_CERTS.
+          sudo install -m 644 root.pem /usr/local/share/ca-certificates/pebble-e2e-root.crt
+          sudo install -m 644 root.pem "$E2E_DIR/pebble-root.pem"
+          sudo update-ca-certificates
+
       - name: Start the dashboard Worker (workerd)
         run: |
           npm run build:cf
@@ -76,6 +97,7 @@ jobs:
           sed 's/"global_fetch_strictly_public", //' wrangler.jsonc > wrangler.e2e.jsonc
           printf 'DATABASE_URL=%s\nJWT_SECRET=%s\nNODE_API_SECRET=%s\nDEVICE_MONTHLY_QUOTA_GB=1\nNODE_ENV=development\n' \
             "$DATABASE_URL" "e2e-jwt-secret-0123456789abcdef0123456789" "$NODE_API_SECRET" > .dev.vars
+          [[ ! -f $E2E_DIR/pebble-root.pem ]] || export NODE_EXTRA_CA_CERTS="$E2E_DIR/pebble-root.pem"
           nohup npx wrangler dev -c wrangler.e2e.jsonc --port 8787 --ip 127.0.0.1 > /tmp/wrangler.log 2>&1 &
           for _ in $(seq 1 60); do curl -fsS http://127.0.0.1:8787/api/health && break; sleep 2; done
           curl -fsS http://127.0.0.1:8787/api/health
@@ -97,25 +119,6 @@ jobs:
           nohup socat "openssl-listen:8788,reuseaddr,fork,cert=$PWD/cp-full.pem,verify=0" tcp:127.0.0.1:8787 > /tmp/socat.log 2>&1 &
           sleep 1
           curl -fsS --cacert ca.pem https://localhost:8788/api/health
-
-      - name: Start Pebble (Let's Encrypt's ACME test server)
-        if: matrix.expose == 'caddy'
-        run: |
-          git clone -q --depth 1 https://github.com/letsencrypt/pebble /tmp/pebble
-          cd /tmp/pebble && go build -o pebble ./cmd/pebble
-          sudo install -m 644 test/certs/pebble.minica.pem "$E2E_DIR/pebble-minica.pem"
-          # HTTP-01 is validated for real: Pebble resolves <ip>.sslip.io and fetches the token from
-          # Caddy on port 80, exactly as Let's Encrypt does.
-          cat > cfg.json <<EOF
-          {"pebble": {"listenAddress": "127.0.0.1:14000", "managementListenAddress": "127.0.0.1:15000",
-            "certificate": "test/certs/localhost/cert.pem", "privateKey": "test/certs/localhost/key.pem",
-            "httpPort": 80, "tlsPort": 8443, "ocspResponderURL": "", "externalAccountBindingRequired": false}}
-          EOF
-          PEBBLE_VA_NOSLEEP=1 PEBBLE_WFE_NONCEREJECT=0 nohup ./pebble -config cfg.json > /tmp/pebble.log 2>&1 &
-          for _ in $(seq 1 30); do curl -fsS --cacert test/certs/pebble.minica.pem https://localhost:15000/roots/0 -o root.pem && break; sleep 1; done
-          # Clients (curl, workerd) trust Pebble's issuing root the way they trust Let's Encrypt's.
-          sudo install -m 644 root.pem /usr/local/share/ca-certificates/pebble-e2e-root.crt
-          sudo update-ca-certificates
 
       - name: Simulate Oracle Cloud's default image firewall
         if: matrix.oracle_firewall
